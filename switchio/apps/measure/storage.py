@@ -8,6 +8,7 @@ import traceback
 import signal
 import atexit
 import itertools
+import sys
 from collections import OrderedDict, deque
 from contextlib import contextmanager
 import tempfile
@@ -17,6 +18,27 @@ import os
 from switchio import utils
 import multiprocessing as mp
 import time
+
+
+def _mp_ctx_for_writer():
+    """Return a multiprocessing context for the storage writer subprocess.
+
+    On macOS, the default *spawn* start method re-imports ``__main__``. That
+    breaks under pytest (and ``python -``) because the child cannot resolve
+    the main module path, so the writer never starts and shared memory is never
+    updated. *fork* keeps the parent's address space (including shm) and avoids
+    that bootstrap path.
+    """
+    if sys.platform == 'darwin':
+        try:
+            return mp.get_context('fork')
+        except ValueError:
+            pass
+    return mp.get_context()
+
+# The measurement writer process and the parent test process both access HDF5
+# files. On macOS, HDF5's file locking commonly prevents that local workflow.
+os.environ.setdefault('HDF5_USE_FILE_LOCKING', 'FALSE')
 
 try:
     import pandas as pd
@@ -73,35 +95,54 @@ class HDFStore(object):
     # app names should generally be shorter then this...
     min_size = 30
     ext = 'hdf5'
+    retry_count = 50
+    retry_sleep = 0.01
 
     def __init__(self, path, dtypes=None):
         self.path = path
         self.dtypes = dtypes
-        self._store = pd.HDFStore(path=path, mode='a')
-        self._store.close()
+        self._store = None
 
     @classmethod
     @contextmanager
     def reader(cls, path, dtypes=None):
-        with cls(path).open(mode='r') as store:
-            yield store
+        yield cls(path, dtypes=dtypes)
 
     @classmethod
     @contextmanager
     def writer(cls, path, dtypes=None, mode='a'):
-        with cls(path).open(mode=mode) as store:
-            yield store
+        yield cls(path, dtypes=dtypes)
 
     @contextmanager
     def open(self, mode='r'):
-        self._store.open(mode=mode)
-        yield self
-        self._store.close()
+        if mode == 'r':
+            last_exc = None
+            for _ in range(self.retry_count):
+                try:
+                    self._store = pd.HDFStore(path=self.path, mode=mode)
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    time.sleep(self.retry_sleep)
+            else:
+                raise last_exc
+        else:
+            self._store = pd.HDFStore(path=self.path, mode=mode)
+        try:
+            yield self
+        finally:
+            self._store.close()
+            self._store = None
 
     def put(self, df, key=None):
         """Write a `pd.DataFrame` to disk by appending it to the HDF table.
         Note: the store must already have been opened by the caller.
         """
+        if self._store is None:
+            with self.open(mode='a'):
+                self.put(df, key=key)
+            return
+
         self._store.append(
             key or self.key,
             df,
@@ -111,16 +152,37 @@ class HDFStore(object):
         self._store.flush(fsync=True)
 
     def read(self):
-        with self.open():
-            return self._store[self.key]
+        last_exc = None
+        for _ in range(self.retry_count):
+            try:
+                with self.open():
+                    return self._store[self.key]
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(self.retry_sleep)
+        raise last_exc
 
     @property
     def data(self):
         return self.read()
 
     def __len__(self):
-        with self.open():
-            return len(self._store.keys())
+        last_exc = None
+        for _ in range(self.retry_count):
+            if not os.path.exists(self.path):
+                time.sleep(self.retry_sleep)
+                continue
+            try:
+                with self.open():
+                    keys = self._store.keys()
+                    if keys:
+                        return len(keys)
+            except Exception as exc:
+                last_exc = exc
+            time.sleep(self.retry_sleep)
+        if last_exc:
+            raise last_exc
+        return 0
 
     @classmethod
     def multiwrite(cls, storepath, dfitems):
@@ -134,7 +196,7 @@ class HDFStore(object):
 
     @classmethod
     def multiread(cls, storepath, dtypes=None):
-        with cls.reader(storepath) as store:
+        with cls(storepath, dtypes=dtypes).open() as store:
             store = store._store
             return pd.concat(
                 (store[key] for key in store.keys()),
@@ -156,11 +218,13 @@ class CSVStore(object):
 
         if dtypes is not None and iter(dtypes):
             # handle pandas `DataFrame.dtypes`
-            items = getattr(dtypes, 'iteritems', None)
+            items = getattr(dtypes, 'items', None)
+            if items is None:
+                items = getattr(dtypes, 'iteritems', None)
             if items:
                 dtypes = items()
             self.dtypes = OrderedDict(dtypes)
-            self.fields = self.dtypes.keys()
+            self.fields = list(self.dtypes.keys())
         else:
             self.dtypes = self.fields = dtypes
 
@@ -219,16 +283,38 @@ class CSVStore(object):
             yield self
             self.csvwriter = None
 
+    @staticmethod
+    def _read_dtypes(dtypes):
+        if not dtypes:
+            return dtypes
+
+        items = getattr(dtypes, 'items', None)
+        items = items() if items else dtypes
+        normalized = OrderedDict()
+        for key, dtype in items:
+            try:
+                ndtype = numpy.dtype(dtype)
+            except TypeError:
+                normalized[key] = dtype
+                continue
+
+            normalized[key] = str if ndtype.kind == 'U' else dtype
+        return normalized
+
     if pd:
         def put(self, df):
             """Append a `pd.DataFrame` to our csv file
             """
-            df.to_csv(self.path, header=False, mode='a')
+            df.to_csv(self.path, header=False, index=False, mode='a')
 
         def read(self):
             """Read the entire csv data set into a `pd.DataFrame`
             """
-            return pd.read_csv(self.path, dtype=self.dtypes)
+            return pd.read_csv(
+                self.path,
+                dtype=self._read_dtypes(self.dtypes),
+                keep_default_na=False,
+            )
 
     else:
         def put(self, row):
@@ -370,13 +456,14 @@ class DataStorer(object):
         self._storepath = path or tmpfile(self.storetype.ext)
         self.store = self.storetype(self._storepath, dtypes=self.dtype)
 
-        self.queue = mp.Queue()
+        self._mp_ctx = _mp_ctx_for_writer()
+        self.queue = self._mp_ctx.Queue()
         self._iput = 0  # queue put counter
 
         # disable SIGINT while we spawn
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         # setup bg writer
-        self._writer = mp.Process(
+        self._writer = self._mp_ctx.Process(
             target=_consume_and_write,
             args=(
                 self.queue, self._storepath, self.store, self._buffer),
@@ -462,13 +549,22 @@ def _consume_and_write(queue, path, store, sharr):
 
             # write frame to disk on buffer fill
             if sharr and sharr.is_full():
+                frame = buff.read().copy()
+                try:  # keep the shared ring buffer current immediately
+                    buff.put(row)
+                    log.debug("{} insert took '{}'".format(
+                              bufftype, time.time() - now))
+                except ValueError:
+                    log.error(traceback.format_exc())
+
                 log.debug('writing to {} storage...'.format(store.ext))
                 try:
-                    # push a data frame
-                    store.put(pd.DataFrame.from_records(buff.read()))
+                    # push the full pre-overwrite frame to disk
+                    store.put(pd.DataFrame.from_records(frame))
                 except ValueError:
                     log.error(traceback.format_exc())
                 log.debug("storage put took '{}'".format(time.time() - now))
+                continue
 
             try:  # push to ring buffer (or store if no pd)
                 buff.put(row)

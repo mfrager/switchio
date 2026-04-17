@@ -5,8 +5,9 @@ import os
 import sys
 import socket
 import itertools
+import shutil
+import warnings
 import pytest
-from distutils import spawn
 from switchio import utils
 
 
@@ -62,15 +63,31 @@ def containers(request, projectdir):
     freeswitch_sounds_dir = os.path.join(projectdir, 'freeswitch-sounds/')
     if request.config.option.usedocker:
         docker = request.getfixturevalue('dockerctl')
-        with docker.run(
-            'safarov/freeswitch:latest',
+        num = request.config.option.ncntrs
+        run_kw = dict(
             volumes={
                 freeswitch_conf_dir: {'bind': '/etc/freeswitch/'},
                 freeswitch_sounds_dir: {'bind': '/usr/share/freeswitch/sounds'},
             },
             environment={'SOUND_RATES': '8000:16000',
                          'SOUND_TYPES': 'music:en-us-callie'},
-            num=request.config.option.ncntrs
+        )
+        # Docker Desktop (macOS): the host cannot reach container bridge IPs
+        # (e.g. 172.17.0.2). Publish ESL and SIP ports on localhost instead.
+        if sys.platform == 'darwin':
+            if num > 1:
+                warnings.warn(
+                    "Docker on macOS: using one FreeSWITCH container only "
+                    "(--num-containers > 1 is unsupported with published ports). "
+                    "Multi-node tests that need several hosts will skip.",
+                    stacklevel=2,
+                )
+                num = 1
+            run_kw['ports'] = {'8021/tcp': 8021, '5080/tcp': 5080}
+        with docker.run(
+            'safarov/freeswitch:latest',
+            num=num,
+            **run_kw,
         ) as containers:
             yield containers
     else:
@@ -94,11 +111,14 @@ def fshosts(request, log):
     elif request.config.option.usedocker:
         containers = request.getfixturevalue('containers')
         for container in containers:
-            ipaddr = container.attrs['NetworkSettings']['IPAddress']
+            if sys.platform == 'darwin':
+                ipaddr = '127.0.0.1'
+            else:
+                ipaddr = container.attrs['NetworkSettings']['IPAddress']
             addrs.append(ipaddr)
             log.info(
-                "FS container @ {} access: docker exec -ti {} fs_cli"
-                .format(ipaddr, container.short_id)
+                "FS container @ {} (docker {}) access: docker exec -ti {} fs_cli"
+                .format(ipaddr, container.short_id, container.short_id)
             )
         yield addrs
 
@@ -108,12 +128,51 @@ def fshosts(request, log):
                     "to for testing")
 
 
+def _fshost_to_ip(host):
+    """Resolve FS hostname to an IPv4/IPv6 address string."""
+    for af in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(af, host.split('%', 1)[0])
+        except OSError:
+            continue
+        return host
+    return socket.gethostbyname(socket.getfqdn(host))
+
+
+def _docker_container_ipv4(container):
+    """Return the container's primary IPv4 on the Docker bridge, if any."""
+    nets = (container.attrs.get('NetworkSettings') or {}).get('Networks') or {}
+    for net in nets.values():
+        addr = (net or {}).get('IPAddress') or ''
+        if addr:
+            return addr
+    return (container.attrs.get('NetworkSettings') or {}).get('IPAddress') or ''
+
+
+@pytest.fixture(scope='session')
+def fssip_host(request, fshosts):
+    """Address for SIP originate destinations, as reachable from FreeSWITCH.
+
+    On Docker Desktop (macOS), ESL uses ``127.0.0.1`` (published ports) while
+    Sofia must still dial the container's own bridge IP for loopback calls.
+    """
+    if request.config.option.usedocker and sys.platform == 'darwin':
+        containers = request.getfixturevalue('containers')
+        ip = _docker_container_ipv4(containers[0])
+        if not ip:
+            pytest.fail(
+                'Docker on macOS: could not determine container IPv4 for SIP '
+                'originate; check NetworkSettings on the test container.'
+            )
+        return ip
+    return _fshost_to_ip(fshosts[0])
+
+
 @pytest.fixture(scope='session')
 def fs_ip_addrs(fshosts):
     '''Convert provided host names to ip addrs via dns.
     '''
-    return list(map(utils.ncompose(
-                socket.gethostbyname, socket.getfqdn), fshosts))
+    return list(map(_fshost_to_ip, fshosts))
 
 
 @pytest.fixture(scope='session')
@@ -152,7 +211,7 @@ def cps(request, travis):
     return cps if not travis else 80
 
 
-@pytest.yield_fixture
+@pytest.fixture
 def con(fshost):
     '''Deliver a esl connection to fshost
     '''
@@ -161,7 +220,7 @@ def con(fshost):
         yield con
 
 
-@pytest.yield_fixture
+@pytest.fixture
 def el(fshost):
     'deliver a connected event listener'
     from switchio import get_listener
@@ -175,7 +234,7 @@ def el(fshost):
     assert not el.is_alive()
 
 
-@pytest.yield_fixture
+@pytest.fixture
 def client(fshost):
     """Deliver a core.Client connected to fshost
     """
@@ -191,7 +250,7 @@ def scenarios(request, fs_socks, loglevel):
     '''Provision and return a SIPp scenario with the remote proxy set to the
     current FS server.
     '''
-    sipp = spawn.find_executable('sipp')
+    sipp = shutil.which('sipp')
     if not sipp:
         pytest.skip("SIPp is required to run call/speed tests")
 
@@ -204,9 +263,12 @@ def scenarios(request, fs_socks, loglevel):
     pl.setLevel(loglevel)
 
     if request.config.option.usedocker:
-        # use the docker 'bridge' network gateway address
-        bind_addr = request.getfixturevalue(
-            'containers')[0].attrs['NetworkSettings']['Gateway']
+        if sys.platform == 'darwin':
+            bind_addr = '127.0.0.1'
+        else:
+            # use the docker 'bridge' network gateway address
+            bind_addr = request.getfixturevalue(
+                'containers')[0].attrs['NetworkSettings']['Gateway']
     else:
         # grab IP from DNS lookup
         bind_addr = socket.getaddrinfo(

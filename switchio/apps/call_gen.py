@@ -31,11 +31,22 @@ def get_originator(contacts, *args, **kwargs):
         if isinstance(contacts, str):
             contacts = (contacts,)
 
-    # pop kwargs destined for the listener
-    _, kwargnames = utils.get_args(handlers.get_listener)
-    lkwargs = {name: kwargs.pop(name) for name in kwargnames if name in kwargs}
+    # Pop kwargs for the listener and for ``Client`` (e.g. ``sip_host``);
+    # remaining keys are for ``Originator`` (rate, limit, rep_fields_func, …).
+    _, lnames = utils.get_args(handlers.get_listener)
+    lkwargs = {name: kwargs.pop(name) for name in lnames if name in kwargs}
 
-    slavepool = api.get_pool(contacts, **lkwargs)
+    _, cnames = utils.get_args(api.Client.__init__)
+    ckwargs = {}
+    for name in cnames:
+        if name == 'listener':
+            continue
+        if name in kwargs:
+            ckwargs[name] = kwargs.pop(name)
+
+    pool_kwargs = dict(lkwargs)
+    pool_kwargs.update(ckwargs)
+    slavepool = api.get_pool(contacts, **pool_kwargs)
     return Originator(slavepool, *args, **kwargs)
 
 

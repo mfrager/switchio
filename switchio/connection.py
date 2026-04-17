@@ -7,7 +7,6 @@
 Asyncio ESL connection abstactions
 """
 import asyncio
-from functools import partial
 from concurrent import futures
 from threading import get_ident
 from . import utils
@@ -19,13 +18,13 @@ class ConnectionError(utils.ESLError):
 
 
 async def await_in_order(awaitables, loop, timeout=None):
-    awaitables = map(partial(asyncio.ensure_future, loop=loop), awaitables)
-    for awaitable in awaitables:
+    futs = [asyncio.ensure_future(a) for a in awaitables]
+    for awaitable in futs:
         try:
-            res = await asyncio.wait_for(awaitable, timeout=timeout, loop=loop)
+            res = await asyncio.wait_for(awaitable, timeout=timeout)
         except (asyncio.CancelledError, asyncio.TimeoutError) as err:
-            for awaitable in awaitables:
-                awaitable.cancel()
+            for f in futs:
+                f.cancel()
             raise
 
     return res
@@ -46,6 +45,8 @@ def run_in_order_threadsafe(awaitables, loop, timeout=0.5, block=True):
 
     if block:
         if not loop.is_running():
+            # Bind the concurrent.futures.Future to this loop; omitting loop=
+            # lets wrap_future pick the wrong loop when none is running yet.
             result = loop.run_until_complete(
                 asyncio.wrap_future(future, loop=loop))
             assert result is future.result()
@@ -59,6 +60,8 @@ async def connect_and_auth(host, port, password, prot, loop, log, timeout=0.5):
     """Try to create a connection and authenticate to the
     target FS ESL.
     """
+    if prot.event_queue is None:
+        prot.event_queue = asyncio.Queue()
     msg = ("Failed to connect to server at '{}:{}'\n"
            "Please check that FreeSWITCH is running and "
            "accepting ESL connections.".format(host, port))
@@ -70,13 +73,16 @@ async def connect_and_auth(host, port, password, prot, loop, log, timeout=0.5):
         ConnectionRefusedError, asyncio.TimeoutError, OSError,
         futures.TimeoutError,
     ) as err:
-        raise ConnectionError(msg.format(host, port))
+        raise ConnectionError(msg)
 
     # TODO: consider using the asyncio_timeout lib here
     try:
         await asyncio.wait_for(prot.authenticate(), timeout)
     except asyncio.TimeoutError:
-        raise ConnectionRefusedError(msg.format(host, port))
+        # Must raise the same ``ConnectionError`` as the TCP path so
+        # ``async_reconnect`` (which only catches ``ConnectionError``) retries
+        # instead of leaving a failed orphan task.
+        raise ConnectionError(msg)
 
 
 async def async_reconnect(host, port, password, prot, loop, log):
@@ -92,7 +98,11 @@ async def async_reconnect(host, port, password, prot, loop, log):
             await connect_and_auth(
                 host, port, password, prot, loop, log, timeout=1)
             break
-        except ConnectionError:
+        except (ConnectionError, OSError, asyncio.TimeoutError):
+            # ``ConnectionError`` is our ESL failure; ``OSError`` covers
+            # builtin ``ConnectionError``/``ConnectionRefusedError`` from
+            # lower layers; ``TimeoutError`` covers edge cases from
+            # ``asyncio.wait_for`` during teardown.
             log.warning(
                 "Failed reconnection attempt...retries"
                 " left {}".format(count - i))
@@ -163,15 +173,37 @@ class Connection(object):
         self.loop = loop if loop else self.loop
         loop = self.loop
 
-        if not self.connected() or not block:
+        # Re-run the handshake whenever the socket is down or auth is not
+        # complete. Do not key only off ``connected()``: after ``disconnect``
+        # the transport can still look "up" briefly, which used to skip this
+        # block and left ``client.connect()`` as a silent no-op on reconnect.
+        need_connect = (
+            not block
+            or self.protocol is None
+            or not self.protocol.connected()
+            or not self.protocol.authenticated())
+
+        if need_connect:
 
             def reconnect(prot):
                 """Schedule a reconnection task.
                 """
                 self.log.debug("Scheduling a reconnection task")
-                asyncio.ensure_future(async_reconnect(
+
+                def _reconnect_done(task):
+                    try:
+                        exc = task.exception()
+                    except asyncio.CancelledError:
+                        return
+                    if exc is not None:
+                        self.log.warning(
+                            "async_reconnect task ended with error: {!r}"
+                            .format(exc))
+
+                fut = asyncio.ensure_future(async_reconnect(
                     host, port, password, prot,
-                    loop, self.log), loop=loop)
+                    loop, self.log))
+                fut.add_done_callback(_reconnect_done)
 
             prot = self.protocol = InboundProtocol(
                 self.host, password, loop, autorecon=self.autorecon,
@@ -182,7 +214,7 @@ class Connection(object):
 
             if block:  # wait for authorization sequence to complete
                 if loop.is_running():
-                    asyncio.run_coroutine_threadsafe(coro, loop=loop).result(3)
+                    asyncio.run_coroutine_threadsafe(coro, loop).result(3)
                 else:
                     loop.run_until_complete(coro)
 
@@ -307,6 +339,11 @@ class Connection(object):
 def get_connection(host, port=8021, password='ClueCon', loop=None):
     """ESL connection factory.
     """
-    loop = loop or asyncio.get_event_loop()
+    if loop is None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Python 3.10+: avoid deprecated get_event_loop() when no loop is set.
+            loop = asyncio.new_event_loop()
     loop._tid = get_ident()
     return Connection(host, port=port, password=password, loop=loop)

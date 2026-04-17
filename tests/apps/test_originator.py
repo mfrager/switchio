@@ -67,7 +67,7 @@ def test_rep_fields(get_orig):
     client = orig.pool.clients[0]
     listener = orig.pool.listeners[0]
     # set dest url and call associating xheader to our replaceable field
-    ident = "{}@{}:{}".format('doggy', client.host, 5080)
+    ident = "{}@{}:{}".format('doggy', client.sip_host, 5080)
     client.set_orig_cmd('{field}',
                         xheaders={client.call_tracking_header: "{field}"})
     orig.rep_fields_func = lambda: {'field': ident}

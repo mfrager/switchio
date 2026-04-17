@@ -13,6 +13,7 @@ Checklist:
 x cluster support
 x load test over multiple nodes is fast
 '''
+import sys
 import pytest
 import time
 from copy import copy
@@ -20,6 +21,13 @@ import contextlib
 from switchio import Service
 from switchio.apps.routers import Router
 from collections import defaultdict
+
+# pysipp uses select.epoll in its process launcher; epoll exists only on Linux.
+if sys.platform != "linux":
+    pytest.skip(
+        "tests/test_routing.py requires pysipp, which needs Linux (select.epoll)",
+        allow_module_level=True,
+    )
 pysipp = pytest.importorskip("pysipp")
 
 

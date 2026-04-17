@@ -11,7 +11,7 @@ from switchio import sync_caller
 from switchio import coroutine
 
 
-def test_coro_cancel(fsip):
+def test_coro_cancel(fsip, fssip_host):
     """Verify that if a call never receives an event which is being
     waited that the waiting coroutine is cancelled at call hangup.
     """
@@ -24,11 +24,11 @@ def test_coro_cancel(fsip):
                 await sess.recv("CHANNEL_ANSWER")
                 await sess.recv("CHANNEL_BRIDGE")
 
-    with sync_caller(fsip, apps={"MyApp": MyApp}) as caller:
+    with sync_caller(fsip, apps={"MyApp": MyApp}, sip_host=fssip_host) as caller:
         # have the external prof call itself by default
         assert 'MyApp' in caller.app_names
         sess, waitfor = caller(
-            "doggy@{}:{}".format(caller.client.host, 5080),
+            "doggy@{}:{}".format(caller.client.sip_host, 5080),
             'MyApp',
             timeout=3,
         )
@@ -54,7 +54,7 @@ def test_coro_cancel(fsip):
         assert el.count_calls() == 0
 
 
-def test_coro_timeout(fsip):
+def test_coro_timeout(fsip, fssip_host):
     """Verify that if a call never receives an event which is being
     waited that the waiting coroutine is cancelled at call hangup.
     """
@@ -67,11 +67,11 @@ def test_coro_timeout(fsip):
                 sess.vars['answered'] = True
                 await sess.recv("CHANNEL_HANGUP", timeout=1)
 
-    with sync_caller(fsip, apps={"MyApp": MyApp}) as caller:
+    with sync_caller(fsip, apps={"MyApp": MyApp}, sip_host=fssip_host) as caller:
         # have the external prof call itself by default
         assert 'MyApp' in caller.app_names
         sess, waitfor = caller(
-            "doggy@{}:{}".format(caller.client.host, 5080),
+            "doggy@{}:{}".format(caller.client.sip_host, 5080),
             'MyApp',
             timeout=3,
         )

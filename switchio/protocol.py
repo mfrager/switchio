@@ -8,8 +8,20 @@ Inbound ESL asyncio protocol
 """
 import asyncio
 from collections import defaultdict, deque
-from six.moves.urllib.parse import unquote
+from urllib.parse import unquote
 from . import utils
+
+
+class _TestEventQueue(object):
+    """Minimal queue for parsing tests when no asyncio loop is bound."""
+
+    __slots__ = ('_items',)
+
+    def __init__(self):
+        self._items = deque()
+
+    def put_nowait(self, item):
+        self._items.append(item)
 
 # debugging - watch out pformat() is slow...
 # from pprint import pformat
@@ -33,7 +45,10 @@ class InboundProtocol(asyncio.Protocol):
         self.loop = loop
         self.on_disconnect = on_disconnect
         self.autorecon = autorecon
-        self.event_queue = asyncio.Queue(loop=loop)
+        if loop is None:
+            self.event_queue = _TestEventQueue()
+        else:
+            self.event_queue = None
         self.log = utils.get_logger(utils.pstr(self))
         self.transport = None
         self._previous = None, None

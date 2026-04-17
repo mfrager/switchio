@@ -31,10 +31,15 @@ class Client(object):
     app_id_header = utils.xheaderify('switchio_app')
 
     def __init__(self, host='127.0.0.1', port='8021', auth='ClueCon',
-                 call_tracking_header=None, listener=None, logger=None):
+                 call_tracking_header=None, listener=None, logger=None,
+                 sip_host=None):
         self.host = host
         self.port = port
         self.auth = auth
+        # Host used in SIP originate URLs, as reachable from FreeSWITCH (may
+        # differ from ``host`` when ESL is reached via published ports, e.g.
+        # Docker Desktop on macOS).
+        self.sip_host = sip_host if sip_host is not None else host
         # works under the assumption that x-headers are forwarded by the proxy
         self.call_tracking_header = call_tracking_header or utils.xheaderify(
             'switchio_originating_session')
@@ -426,12 +431,14 @@ class Client(object):
 
 
 @contextmanager
-def get_client(host, port='8021', auth='ClueCon', apps=None):
+def get_client(host, port='8021', auth='ClueCon', apps=None, sip_host=None):
     '''A context manager which delivers an active `Client` containing a started
     `EventListener` with applications loaded that were passed in the `apps` map
     '''
     client = Client(
-        host, port, auth, listener=handlers.get_listener(host, port, auth)
+        host, port, auth,
+        listener=handlers.get_listener(host, port, auth),
+        sip_host=sip_host,
     )
     client.listener.connect()
     client.connect()
@@ -480,18 +487,24 @@ def get_pool(contacts, **kwargs):
     SlavePair = namedtuple("SlavePair", "client listener")
     pairs = deque()
 
+    _, listener_kw = utils.get_args(handlers.get_listener)
+    _, client_kw = utils.get_args(Client.__init__)
+    listener_kwargs = {n: kwargs[n] for n in listener_kw if n in kwargs}
+
     # instantiate all pairs
     for contact in contacts:
         if isinstance(contact, str):
             contact = (contact,)
 
-        # create pairs
-        listener = handlers.get_listener(*contact, **kwargs)
+        # create pairs (listener accepts only its own parameters; e.g.
+        # ``sip_host`` is for ``Client`` only)
+        listener = handlers.get_listener(*contact, **listener_kwargs)
 
-        # extract client only kwargs
-        _, kwargnames = utils.get_args(Client.__init__)
         clientonly = {
-            name: kwargs[name] for name in kwargnames if name in kwargs}
+            name: kwargs[name]
+            for name in client_kw
+            if name in kwargs and name != 'listener'
+        }
 
         client = Client(
             *contact,

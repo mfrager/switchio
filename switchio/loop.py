@@ -20,15 +20,9 @@ from .utils import get_event_time
 from .connection import get_connection
 
 
-@asyncio.coroutine
-def just_yield():
-    """A "just yield" coroutine which triggers an interation of the event loop.
-
-    If you think this is a nightmare to understand have you asked yourself how
-    this will ever work once these legacy types of generator "coroutines" are
-    removed from the language?
-    """
-    yield
+async def just_yield():
+    """Yield to the event loop (asyncio cooperative scheduling)."""
+    await asyncio.sleep(0)
 
 
 def new_event_loop():
@@ -197,7 +191,7 @@ class EventLoop(object):
             raise utils.ConfigurationError("you must call 'connect' first")
 
         self._entry_fut = asyncio.run_coroutine_threadsafe(
-            self._listen_forever(), loop=self.loop)
+            self._listen_forever(), self.loop)
 
     def wait(self, timeout=None):
         """Wait until the event loop thread terminates or timeout.
@@ -316,7 +310,7 @@ class EventLoop(object):
                     # look up and schedule assigned coroutines
                     # e -> handler -> coro1, coro2, ... coroN
                     for coro in coros:
-                        task = asyncio.ensure_future(coro(*ret), loop=loop)
+                        task = asyncio.ensure_future(coro(*ret))
                         task.add_done_callback(
                             partial(handle_result, log=self.log, model=model))
                         await just_yield()  # loop spin
@@ -456,7 +450,7 @@ class EventLoop(object):
         if pending:
             self.log.debug("Waiting on all pending tasks {}".format(pending))
             asyncio.run_coroutine_threadsafe(
-                asyncio.wait(pending, loop=self.loop), loop=self.loop
+                asyncio.wait(pending), self.loop
                 ).result(3)
 
             # XXX: this results in task exceptions be logged

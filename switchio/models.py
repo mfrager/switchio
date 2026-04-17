@@ -197,7 +197,7 @@ class Session(object):
 
         fut.add_done_callback(self.unreg_tasks)
         return fut if not timeout else asyncio.wait_for(
-            fut, timeout, loop=loop)
+            fut, timeout)
 
     async def poll(self, events, timeout=None,
                    return_when=asyncio.FIRST_COMPLETED):
